@@ -4,10 +4,12 @@ import random
 import re
 import threading
 import time
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Callable, List, Optional, Tuple
+from itertools import zip_longest
+from typing import Callable, Dict, List, Optional, Tuple
 
 import pandas as pd
 from jobspy import scrape_jobs
@@ -25,6 +27,14 @@ YEARS_RX = re.compile(
     r"(\d{1,2})\s*(?:\+|plus)?\s*(?:(?:to|-|\u2013)\s*\d{1,2}\s*)?(?:years?|yrs?)"
     r"(?:\s+of)?(?:\s+(?:relevant|professional|work|hands-on|industry|related|proven|total))*\s+experience",
     re.I)
+
+# Most reliable first. When MAX_TASKS_PER_JOB trims a search, the flaky sites are the ones that get cut.
+SITE_ORDER = {s: i for i, s in enumerate(
+    ["indeed", "naukri", "bayt", "bdjobs", "glassdoor", "linkedin", "google", "zip_recruiter"])}
+
+# A site that has produced ZERO jobs after this many finished requests is treated as blocked for the
+# rest of the job (its remaining requests are skipped instead of burning time, retries and IP reputation).
+BLOCK_AFTER = getattr(C, "BLOCK_AFTER", 3)
 
 
 class Cancelled(Exception):
@@ -50,6 +60,60 @@ class RunResult:
     df: pd.DataFrame
     funnel: List[Tuple[str, int]] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
+
+
+class SiteHealth:
+    """Per-job, thread-safe tally of what each site actually returned.
+
+    jobspy mostly LOGS 429/403 and returns an empty DataFrame instead of raising, so without this a
+    blocked site looks like a 'successful' request with zero rows and nobody ever finds out.
+    """
+
+    def __init__(self, block_after: int = BLOCK_AFTER):
+        self.block_after = block_after
+        self._lock = threading.Lock()
+        self._stats: Dict[str, dict] = defaultdict(
+            lambda: {"tasks": 0, "jobs": 0, "empty": 0, "failed": 0, "skipped": 0, "last_error": ""})
+
+    def is_blocked(self, site: str) -> bool:
+        with self._lock:
+            s = self._stats[site]
+            return s["jobs"] == 0 and (s["empty"] + s["failed"]) >= self.block_after
+
+    def record(self, site: str, rows: int, err: Optional[str] = None):
+        with self._lock:
+            s = self._stats[site]
+            s["tasks"] += 1
+            if err:
+                s["failed"] += 1
+                s["last_error"] = err
+            elif rows == 0:
+                s["empty"] += 1
+            else:
+                s["jobs"] += rows
+
+    def record_skipped(self, site: str):
+        with self._lock:
+            self._stats[site]["skipped"] += 1
+
+    def summary(self, labels: Dict[str, str]) -> List[str]:
+        lines = []
+        with self._lock:
+            for site, s in self._stats.items():
+                if not (s["tasks"] or s["skipped"]):
+                    continue
+                label = labels.get(site, site)
+                if s["jobs"] > 0:
+                    lines.append(f"{label}: {s['jobs']} jobs from {s['tasks']} request(s).")
+                    continue
+                line = f"{label} returned no jobs for {s['tasks']} request(s)"
+                if s["skipped"]:
+                    line += f"; {s['skipped']} more skipped after repeated failures"
+                line += " (likely blocked or rate-limited; add proxies via SCRAPER_PROXIES)."
+                if s["last_error"]:
+                    line += f" Last error: {s['last_error']}"
+                lines.append(line)
+        return lines
 
 
 # ======================= planning =======================
@@ -90,21 +154,38 @@ def resolve_regions(countries: List[str], cities: List[str]) -> Tuple[List[Regio
 
 
 def plan_tasks(req: ScrapeRequest, regions: List[Region]) -> Tuple[List[Task], List[str]]:
+    """Build the request list, ordered so that a cap trims the LEAST valuable requests first.
+
+    1. Sites are sorted by reliability (Indeed/Naukri before LinkedIn/Google).
+    2. Global sites (e.g. Bayt) run once per term, independent of regions.
+    3. Regional tasks are interleaved round-robin across regions, so a cap trims the tail of every
+       region's list instead of dropping whole regions (regions are already priority-sorted).
+    """
     terms = [req.search_term, *req.extra_search_terms]
-    tasks, warnings, global_done = [], [], set()
-    for region in regions:                       # region-major: a cap trims low-priority regions only
-        for site in req.sites:
+    sites = sorted(dict.fromkeys(req.sites), key=lambda s: SITE_ORDER.get(s, 99))
+    warnings: List[str] = []
+
+    global_tasks = [Task(site, t, Region("", C.DEFAULT_COUNTRY))
+                    for site in sites if C.SITE_RULES[site]["scope"] == "global"
+                    for t in terms]
+
+    per_region: List[List[Task]] = []
+    for region in regions:
+        bucket: List[Task] = []
+        for site in sites:
             rule = C.SITE_RULES[site]
             if rule["scope"] == "global":
-                for t in terms:
-                    if (site, t) not in global_done:
-                        global_done.add((site, t))
-                        tasks.append(Task(site, t, Region("", C.DEFAULT_COUNTRY)))
                 continue
             allowed = rule["countries"]
             if allowed is not None and region.country not in allowed:
                 continue
-            tasks.extend(Task(site, t, region) for t in terms)
+            bucket.extend(Task(site, t, region) for t in terms)
+        if bucket:
+            per_region.append(bucket)
+
+    interleaved = [t for layer in zip_longest(*per_region) for t in layer if t is not None]
+    tasks = global_tasks + interleaved
+
     if len(tasks) > C.MAX_TASKS_PER_JOB:
         warnings.append(f"Search needs {len(tasks)} requests; limited to {C.MAX_TASKS_PER_JOB}. "
                         "Pick fewer countries/sites for full coverage.")
@@ -174,20 +255,25 @@ def build_kwargs(task: Task, req: ScrapeRequest, results_wanted: int) -> dict:
 
 
 def scrape_one(task: Task, req: ScrapeRequest, results_wanted: int,
-               cancel: threading.Event) -> Tuple[Optional[pd.DataFrame], Optional[str]]:
+               cancel: threading.Event, health: SiteHealth) -> Tuple[Optional[pd.DataFrame], Optional[str]]:
     kw = build_kwargs(task, req, results_wanted)
     err = "unknown error"
     for attempt in range(C.SCRAPE_RETRIES + 1):
         if cancel.is_set():
             return None, "cancelled"
+        if health.is_blocked(task.site):              # site already proved unusable in this job
+            health.record_skipped(task.site)
+            return None, "skipped"
         try:
             with SITE_SEMAPHORES[task.site]:          # only the network call holds the slot
                 df = scrape_jobs(**kw)
+            health.record(task.site, 0 if df is None else len(df))
             return df, None
         except Exception as e:                        # noqa: BLE001 - any site failure is non-fatal
             err = str(e)[:200] or e.__class__.__name__
             if attempt < C.SCRAPE_RETRIES:
                 time.sleep(2 ** attempt + random.random())
+    health.record(task.site, 0, err)
     return None, err
 
 
@@ -430,16 +516,17 @@ def run(req: ScrapeRequest,
                          "(e.g. ZipRecruiter is US/Canada only, Naukri is India only).")
 
     results_wanted = min(req.results_per_site, C.MAX_RESULTS_PER_SITE)
+    health = SiteHealth()
     frames, done = [], 0
     on_progress(0, len(tasks), None)
     with ThreadPoolExecutor(max_workers=C.MAX_PARALLEL_TASKS) as pool:
-        futures = {pool.submit(scrape_one, t, req, results_wanted, cancel): t for t in tasks}
+        futures = {pool.submit(scrape_one, t, req, results_wanted, cancel, health): t for t in tasks}
         for fut in as_completed(futures):
             t = futures[fut]
             df, err = fut.result()
             done += 1
             msg = None
-            if err and err != "cancelled":
+            if err and err not in ("cancelled", "skipped"):
                 msg = f"{C.SITE_LABELS[t.site]} | {t.region.label or 'global'} | {t.term}: {err}"
             elif df is not None and len(df):
                 df = df.copy()
@@ -448,8 +535,11 @@ def run(req: ScrapeRequest,
             on_progress(done, len(tasks), msg)
     if cancel.is_set():
         raise Cancelled()
+
+    summary = health.summary(C.SITE_LABELS)           # per-site "who returned what / who is blocked"
+    warnings += summary
     if not frames:
-        raise ValueError("No jobs came back from any site. Check the warnings; sites may be rate-limiting "
-                         "(add proxies via SCRAPER_PROXIES).")
+        raise ValueError("No jobs came back from any site. " + " ".join(summary) +
+                         " Sites may be rate-limiting (add proxies via SCRAPER_PROXIES).")
     out, funnel = process(frames, req)
     return RunResult(out, funnel, warnings)
